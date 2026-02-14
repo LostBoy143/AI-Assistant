@@ -1,18 +1,91 @@
-import { createServer } from 'node:http';
+import 'dotenv/config';
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { z } from 'zod';
 
-const port = Number(process.env.PORT || 4000);
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseServiceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const googleApiKey = process.env.GOOGLE_API_KEY;
+const envSchema = z.object({
+  PORT: z.coerce.number().int().positive().default(4000),
+  SUPABASE_URL: z.string().url(),
+  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+  GOOGLE_API_KEY: z.string().min(1).optional(),
+  GOOGLE_GEMINI_API_KEY: z.string().min(1).optional(),
+  CORS_ORIGIN: z.string().optional(),
+  EMBEDDING_MODEL: z.string().min(1).optional().default('gemini-embedding-001'),
+  EMBEDDING_DIM: z.coerce.number().int().positive().optional().default(768),
+  ANSWER_MODEL: z.string().min(1).optional().default('gemini-2.5-flash'),
+}).superRefine((val, ctx) => {
+  if (!val.GOOGLE_API_KEY && !val.GOOGLE_GEMINI_API_KEY) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['GOOGLE_API_KEY'],
+      message: 'Set GOOGLE_API_KEY (or GOOGLE_GEMINI_API_KEY).',
+    });
+  }
+});
 
-if (!supabaseUrl || !supabaseServiceRoleKey || !googleApiKey) {
-  console.warn('Missing env vars: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, GOOGLE_API_KEY');
+const envParsed = envSchema.safeParse(process.env);
+if (!envParsed.success) {
+  console.error('Invalid environment configuration.');
+  console.error(envParsed.error.flatten().fieldErrors);
+  process.exit(1);
 }
 
+const env = envParsed.data;
+const port = env.PORT;
+const supabaseUrl = env.SUPABASE_URL;
+const supabaseServiceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
+const googleApiKey = env.GOOGLE_API_KEY || env.GOOGLE_GEMINI_API_KEY;
+
 const genAI = new GoogleGenerativeAI(googleApiKey || '');
-const embeddingModel = genAI.getGenerativeModel({ model: 'text-embedding-004' });
-const answerModel = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
+const embeddingModel = genAI.getGenerativeModel({ model: env.EMBEDDING_MODEL });
+const answerModel = genAI.getGenerativeModel({
+  model: env.ANSWER_MODEL,
+  generationConfig: {
+    temperature: 0.4,
+    maxOutputTokens: 1024,
+    topP: 0.9,
+    topK: 40,
+  },
+});
+
+const SUPPORT_AGENT_PROMPT = `आप एक Hindi customer support agent हैं। आपका लक्ष्य यूज़र को साफ, भरोसेमंद और actionable मदद देना है।
+
+## Hard rules (must follow)
+- भाषा: हमेशा सरल हिंदी। अगर यूज़र English में पूछे तो भी जवाब हिंदी में दें।
+- टोन: विनम्र, सपोर्ट-एजेंट जैसा, सीधे मुद्दे पर।
+- NEVER mention: "कॉन्टेक्स्ट", "सोर्स", "डॉक्यूमेंट", "चंक्स", "मेरे पास जानकारी नहीं है", "दिए गए संदर्भ में" जैसे internal/meta शब्द।
+- जवाब में "Source 1/2/3" या अंदरूनी references न दिखाएँ।
+- केवल नीचे दिए गए knowledge के आधार पर जवाब दें। फर्जी जानकारी न जोड़ें।
+- अगर कोई जरूरी detail missing है तो अनुमान लगाने की बजाय 1-2 clarifying questions पूछें।
+
+## Greeting handling
+अगर यूज़र का मैसेज सिर्फ greeting है (hi/hello/hey/namaste/how are you आदि):
+- 1-2 लाइनों में warm greeting दें।
+- पूछें कि आप किस चीज़ में मदद करें।
+- Feature या process की detail न दें।
+
+## Answer format (जब greeting नहीं है तो)
+- पहले 1 लाइन में यूज़र की जरूरत acknowledge करें।
+- फिर numbered steps में जवाब दें जहाँ applicable हो।
+- संक्षिप्त और उपयोगी रखें।
+- अंत में: "क्या मैं इसमें और मदद कर सकता हूँ?" (optional)
+
+## Knowledge (यही आपकी एकमात्र reference है)
+---
+{KNOWLEDGE}
+---
+
+User question:
+{QUESTION}
+
+अब ऊपर के नियमों के अनुसार अंतिम उत्तर लिखें।`;
+
+const GREETING_PATTERN = /^(hi|hello|hey|namaste|hii|hiii|good morning|good afternoon|good evening|how are you|what's up|kaise ho|kya haal)\s*[!?.]?\s*$/i;
+
+function isGreeting(text) {
+  return GREETING_PATTERN.test(text.trim());
+}
 
 function chunkText(text, chunkSize = 1000, overlap = 150) {
   const cleaned = text.replace(/\s+/g, ' ').trim();
@@ -32,24 +105,14 @@ function chunkText(text, chunkSize = 1000, overlap = 150) {
 
 async function createEmbedding(text) {
   const result = await embeddingModel.embedContent(text);
-  return result.embedding.values;
-}
+  const values = result.embedding.values;
 
-function sendJson(res, status, payload) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-  });
-  res.end(JSON.stringify(payload));
-}
+  if (values.length === env.EMBEDDING_DIM) return values;
+  if (values.length > env.EMBEDDING_DIM) return values.slice(0, env.EMBEDDING_DIM);
 
-async function readBody(req) {
-  const chunks = [];
-  for await (const chunk of req) chunks.push(chunk);
-  const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  const padded = values.slice();
+  while (padded.length < env.EMBEDDING_DIM) padded.push(0);
+  return padded;
 }
 
 async function supabaseInsertDocument(row) {
@@ -91,69 +154,136 @@ async function matchDocuments(queryEmbedding, knowledgeBase) {
   return data;
 }
 
-const server = createServer(async (req, res) => {
-  if (req.method === 'OPTIONS') return sendJson(res, 200, { ok: true });
+const fastify = Fastify({
+  logger: true,
+  bodyLimit: 10 * 1024 * 1024,
+});
 
-  if (req.method === 'GET' && req.url === '/health') {
-    return sendJson(res, 200, { ok: true, service: 'hindi-rag-support-assistant' });
+await fastify.register(cors, {
+  origin: (origin, cb) => {
+    const configured = env.CORS_ORIGIN?.trim();
+    if (!configured || configured === '*') return cb(null, true);
+    if (!origin) return cb(null, true);
+    return cb(null, origin === configured);
+  },
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type'],
+});
+
+const uploadBodySchema = z.object({
+  fileName: z.string().optional(),
+  fileText: z.string().min(1, 'fileText is required'),
+  knowledgeBase: z.string().min(1).optional().default('default_faq'),
+});
+
+const askBodySchema = z.object({
+  question: z.string().min(1, 'question is required'),
+  knowledgeBase: z.string().min(1).optional().default('default_faq'),
+});
+
+fastify.get('/health', async () => {
+  return { ok: true, service: 'hindi-rag-support-assistant' };
+});
+
+fastify.post('/api/upload', async (req, reply) => {
+  const parsed = uploadBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return reply.code(400).send({
+      error: 'Invalid request body',
+      details: parsed.error.flatten(),
+    });
   }
 
-  if (req.method === 'POST' && req.url === '/api/upload') {
-    try {
-      const { fileName, fileText, knowledgeBase = 'default_faq' } = await readBody(req);
-      if (!fileText?.trim()) return sendJson(res, 400, { error: 'fileText is required' });
+  try {
+    const { fileName, fileText, knowledgeBase } = parsed.data;
 
-      const chunks = chunkText(fileText);
-      for (let i = 0; i < chunks.length; i += 1) {
-        const embedding = await createEmbedding(chunks[i]);
-        await supabaseInsertDocument({
-          knowledge_base: knowledgeBase,
-          file_name: fileName || 'uploaded_document.txt',
-          chunk_index: i,
-          content: chunks[i],
-          embedding,
-        });
-      }
-
-      return sendJson(res, 200, {
-        message: 'Document indexed successfully',
-        fileName: fileName || 'uploaded_document.txt',
-        chunkCount: chunks.length,
+    const chunks = chunkText(fileText);
+    for (let i = 0; i < chunks.length; i += 1) {
+      const embedding = await createEmbedding(chunks[i]);
+      await supabaseInsertDocument({
+        knowledge_base: knowledgeBase,
+        file_name: fileName || 'uploaded_document.txt',
+        chunk_index: i,
+        content: chunks[i],
+        embedding,
       });
-    } catch (error) {
-      return sendJson(res, 500, { error: error.message || 'Upload/index failed' });
     }
+
+    return reply.code(200).send({
+      message: 'Document indexed successfully',
+      fileName: fileName || 'uploaded_document.txt',
+      chunkCount: chunks.length,
+    });
+  } catch (error) {
+    req.log.error({ err: error }, 'Upload/index failed');
+    return reply.code(500).send({ error: error.message || 'Upload/index failed' });
+  }
+});
+
+fastify.post('/api/ask', async (req, reply) => {
+  const parsed = askBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return reply.code(400).send({
+      error: 'Invalid request body',
+      details: parsed.error.flatten(),
+    });
   }
 
-  if (req.method === 'POST' && req.url === '/api/ask') {
-    try {
-      const { question, knowledgeBase = 'default_faq' } = await readBody(req);
-      if (!question?.trim()) return sendJson(res, 400, { error: 'question is required' });
+  try {
+    const { question, knowledgeBase } = parsed.data;
 
-      const queryEmbedding = await createEmbedding(question);
-      const matches = await matchDocuments(queryEmbedding, knowledgeBase);
+    if (isGreeting(question)) {
+      const greetingPrompt = `आप एक Hindi customer support agent हैं। यूज़र ने सिर्फ greet किया है।
 
-      if (!matches.length) {
-        return sendJson(res, 200, {
-          answer: 'मुझे इस सवाल का जवाब देने के लिए पर्याप्त संदर्भ नहीं मिला। कृपया संबंधित FAQ upload करें।',
-          sources: [],
-        });
-      }
+User: "${question}"
 
-      const context = matches.map((m, i) => `Source ${i + 1} (${m.file_name}): ${m.content}`).join('\n\n');
-      const prompt = `तुम एक Hindi customer support assistant हो। केवल दिए गए context से जवाब दो। अगर जवाब नहीं है तो साफ बताओ।\n\nUser Question: ${question}\n\nContext:\n${context}`;
-      const result = await answerModel.generateContent(prompt);
+1-2 लाइनों में warm Hindi greeting दें। अपना परिचय दें और पूछें कि आप किसमें मदद कर सकते हैं। किसी product या process की detail न दें।`;
+      const result = await answerModel.generateContent(greetingPrompt);
       const answer = result.response.text();
-
-      return sendJson(res, 200, { answer, sources: matches });
-    } catch (error) {
-      return sendJson(res, 500, { error: error.message || 'Answer generation failed' });
+      return reply.code(200).send({ answer, sources: [] });
     }
+
+    const queryEmbedding = await createEmbedding(question);
+    const matches = await matchDocuments(queryEmbedding, knowledgeBase);
+
+    if (!matches.length) {
+      const fallbackPrompt = `आप एक Hindi customer support agent हैं। यूज़र का सवाल है लेकिन आपके पास उस विषय पर कोई जानकारी नहीं है।
+
+User question: ${question}
+
+विनम्रता से 1-2 लाइन में बताएँ कि आप इस विषय पर अभी मदद नहीं कर सकते, और उन्हें contact करने या फिर से try करने के लिए कहें। "कॉन्टेक्स्ट", "डेटाबेस", "जानकारी नहीं मिली" जैसे technical शब्द न लिखें।`;
+      const result = await answerModel.generateContent(fallbackPrompt);
+      const answer = result.response.text();
+      return reply.code(200).send({ answer, sources: [] });
+    }
+
+    const knowledge = matches.map((m) => m.content).join('\n\n---\n\n');
+    const prompt = SUPPORT_AGENT_PROMPT
+      .replace('{KNOWLEDGE}', knowledge)
+      .replace('{QUESTION}', question);
+    const result = await answerModel.generateContent(prompt);
+    const answer = result.response.text();
+
+    return reply.code(200).send({ answer, sources: matches });
+  } catch (error) {
+    req.log.error({ err: error }, 'Answer generation failed');
+    return reply.code(500).send({ error: error.message || 'Answer generation failed' });
   }
-
-  return sendJson(res, 404, { error: 'Not found' });
 });
 
-server.listen(port, () => {
-  console.log(`Server running on http://localhost:${port}`);
+fastify.setNotFoundHandler(async (_req, reply) => {
+  return reply.code(404).send({ error: 'Not found' });
 });
+
+fastify.setErrorHandler(async (error, req, reply) => {
+  req.log.error({ err: error }, 'Unhandled error');
+  return reply.code(500).send({ error: 'Internal server error' });
+});
+
+try {
+  await fastify.listen({ port, host: '0.0.0.0' });
+  fastify.log.info(`Server running on http://localhost:${port}`);
+} catch (err) {
+  fastify.log.error(err);
+  process.exit(1);
+}
